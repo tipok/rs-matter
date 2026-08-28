@@ -40,6 +40,36 @@ use super::{
     SPAKE2_SESSION_KEYS_INFO,
 };
 
+/// PBKDFParamResp without session_parameters for Apple compatibility
+#[derive(FromTLV, ToTLV, Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[tlvargs(lifetime = "'a", start = 1)]
+struct PBKDFParamRespNoSessionParams<'a> {
+    /// The initiator random bytes (echoed back)
+    pub initiator_random: OctetStr<'a>,
+    /// The responder random bytes
+    pub responder_random: OctetStr<'a>,
+    /// The responder session identifier
+    pub responder_ssid: u16,
+    /// The PBKDF2 parameters, if any
+    pub params: Option<PBKDFParamRespParams<'a>>,
+}
+
+/// Create a PBKDFParamResp for responder that omits session_parameters for Apple compatibility
+fn pbkdf_param_response_apple<'a>(
+    initiator_random: &'a [u8],
+    responder_random: &'a [u8],
+    responder_ssid: u16,
+    params: Option<PBKDFParamRespParams<'a>>,
+) -> PBKDFParamRespNoSessionParams<'a> {
+    PBKDFParamRespNoSessionParams {
+        initiator_random: OctetStr::new(initiator_random),
+        responder_random: OctetStr::new(responder_random),
+        responder_ssid,
+        params,
+    }
+}
+
 /// The PASE Responder (device side) handler
 pub struct PaseResponder<'a, C: Crypto> {
     crypto: C,
@@ -228,21 +258,16 @@ impl<'a, C: Crypto> PaseResponder<'a, C> {
 
                 initiator_random.load(Spake2pRandomRef::try_new(req.initiator_random.0)?);
 
-                // Generate response
-                let max_paths = exchange.matter().dev_det().max_paths_per_invoke;
-                let resp = PBKDFParamResp {
-                    initiator_random: OctetStr::new(initiator_random.access()),
-                    responder_random: OctetStr::new(our_random.access()),
-                    responder_ssid: local_sessid,
-                    params: (!req.has_params).then(|| PBKDFParamRespParams {
+                // Generate response (Apple-compatible: omit session_parameters)
+                let resp = pbkdf_param_response_apple(
+                    initiator_random.access(),
+                    our_random.access(),
+                    local_sessid,
+                    (!req.has_params).then(|| PBKDFParamRespParams {
                         iterations: count,
                         salt: OctetStr::new(&salt[..salt_len]),
                     }),
-                    session_parameters: Some(crate::sc::SessionParameters {
-                        max_paths_per_invoke: Some(max_paths),
-                        ..Default::default()
-                    }),
-                };
+                );
 
                 (local_sessid, req.initiator_ssid, resp)
             };
@@ -495,5 +520,47 @@ impl<'a, C: Crypto> PaseResponder<'a, C> {
             state.pase.session_timeout = None;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tlv::{TagType, TLVTag};
+    use crate::utils::storage::WriteBuf;
+
+    #[test]
+    fn pbkdf_response_omits_optional_responder_session_parameters() {
+        let initiator_random = [0x11; 32];
+        let responder_random = [0x22; 32];
+        let salt = [0x33; 16];
+        let response = pbkdf_param_response_apple(
+            &initiator_random,
+            &responder_random,
+            0x1234,
+            Some(PBKDFParamRespParams {
+                iterations: 1_000,
+                salt: OctetStr::new(&salt),
+            }),
+        );
+
+        let mut bytes = [0; 256];
+        let mut writer = WriteBuf::new(&mut bytes);
+        response.to_tlv(&TLVTag::Anonymous, &mut writer).unwrap();
+
+        // Verify that session_parameters is NOT included in the serialized output
+        // by checking that tag 5 (session_parameters) is not present
+        // The serialized output should only have tags 1-4
+        let serialized = writer.as_slice();
+        assert!(!serialized.contains(&5u8), "session_parameters tag (5) should not be present");
+
+        // Also verify deserialization works
+        let decoded: PBKDFParamRespNoSessionParams = 
+            PBKDFParamRespNoSessionParams::from_tlv(&TLVElement::new(serialized)).unwrap();
+
+        assert_eq!(decoded.initiator_random.0, initiator_random);
+        assert_eq!(decoded.responder_random.0, responder_random);
+        assert_eq!(decoded.responder_ssid, 0x1234);
+        assert_eq!(decoded.params.unwrap().iterations, 1_000);
     }
 }
