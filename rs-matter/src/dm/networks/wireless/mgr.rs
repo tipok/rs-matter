@@ -164,6 +164,12 @@ where
                     }
 
                     Self::wait_while_connected_status(net_ctl, true).await?;
+
+                    // Guard against a tight loop when connect() returns Ok but
+                    // connected() immediately reports false (e.g. the operational
+                    // flag flickers during netif reconfiguration). A 1s pause lets
+                    // the WiFi/netif state settle before reconnecting.
+                    Timer::after_secs(1).await;
                 }
             } else {
                 // No networks to connect to, wait for a change in the networks state before trying again
